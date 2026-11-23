@@ -11,6 +11,7 @@ import { validTeamIds } from '~/common/utils/team-manager'
 import { Team } from '~/types'
 
 import { EncryptedFields } from '../../utils/encryption-utils'
+import { organizationInactiveColumn, withoutDeactivatedOrganizations } from '../managers/deactivated-organizations'
 
 // Nonzero means a flow's encrypted secret inputs couldn't be decrypted (most likely Fernet key skew
 // between Django and the workers, or a corrupt blob). The flow still runs, but its secret-input steps
@@ -64,7 +65,9 @@ const ROW_VERSION = "f.xmin::text || '/' || f.ctid::text"
 const ROW_UNCHANGED = `cached.row_version = ${ROW_VERSION}`
 
 const HOG_FLOW_COLUMNS = HOG_FLOW_FIELDS.map((field) =>
-    field === 'id' ? 'f.id' : `CASE WHEN ${ROW_UNCHANGED} THEN NULL ELSE f.${field} END AS ${field}`
+    field === 'id' || field === 'team_id'
+        ? `f.${field}`
+        : `CASE WHEN ${ROW_UNCHANGED} THEN NULL ELSE f.${field} END AS ${field}`
 )
 
 const FULL_READ_MAX_AGE_MS = 10 * 60 * 1000
@@ -72,7 +75,10 @@ const PRIMARY_RESULT_TTL_MS = 60 * 1000
 const PRIMARY_RESULT_MAX_SIZE = 10_000
 
 type CachedHogFlow = { flow: HogFlow; rowVersion: string }
-type HogFlowRow = { id: HogFlow['id']; row_version: string } & ({ unchanged: true } | (HogFlow & { unchanged: false }))
+type HogFlowRow = Pick<HogFlow, 'id' | 'team_id'> & { row_version: string } & (
+        | { unchanged: true }
+        | (HogFlow & { unchanged: false })
+    )
 
 export class HogFlowManagerService {
     private lazyLoader: LazyLoader<HogFlow>
@@ -85,7 +91,8 @@ export class HogFlowManagerService {
     constructor(
         private postgres: PostgresRouter,
         private pubSub: PubSub,
-        private encryptedFields: EncryptedFields
+        private encryptedFields: EncryptedFields,
+        private skipDeactivatedOrganizations = false
     ) {
         // The reload-hog-flows pub/sub below is the primary invalidation; these ages bound how
         // stale a worker can run when it misses the publish (pod restart, Redis blip). Live edits
@@ -310,18 +317,22 @@ export class HogFlowManagerService {
         return await this.fetchHogFlows(ids, PostgresUse.COMMON_READ, cached)
     }
 
+    private organizationInactiveSelect(table: string): string {
+        return this.skipDeactivatedOrganizations ? `, ${organizationInactiveColumn(table)}` : ''
+    }
+
     private async fetchTeamHogFlows(teamIds: string[]): Promise<Record<string, HogFlowTeamInfo[]>> {
         logger.debug('[HogFlowManager]', 'Fetching team hog flows', { teamIds })
         const response = await this.postgres.query<HogFlowTeamInfo>(
             PostgresUse.COMMON_READ,
-            `SELECT id, team_id, version, trigger->>'type' AS trigger_type FROM posthog_hogflow WHERE status='active' AND team_id = ANY($1)`,
+            `SELECT id, team_id, version, trigger->>'type' AS trigger_type${this.organizationInactiveSelect('posthog_hogflow')} FROM posthog_hogflow WHERE status='active' AND team_id = ANY($1)`,
             [validTeamIds(teamIds)],
             'fetchAllTeamHogFlows'
         )
 
         const byTeam: Record<string, HogFlowTeamInfo[]> = {}
 
-        for (const item of response.rows) {
+        for (const item of withoutDeactivatedOrganizations('hog_flow', response.rows)) {
             const teamId = item.team_id.toString()
             if (!byTeam[teamId]) {
                 byTeam[teamId] = []
@@ -338,7 +349,7 @@ export class HogFlowManagerService {
         const validIds = validTeamIds(teamIds)
         const response = await this.postgres.query<Pick<HogFlow, 'id' | 'team_id'>>(
             PostgresUse.COMMON_READ,
-            `SELECT id, team_id FROM posthog_hogflow
+            `SELECT id, team_id${this.organizationInactiveSelect('posthog_hogflow')} FROM posthog_hogflow
              WHERE status = 'active' AND team_id = ANY($1)
                AND (
                    COALESCE(jsonb_path_exists(actions, '$[*] ? (@.type == "wait_until_condition")'), false)
@@ -351,7 +362,7 @@ export class HogFlowManagerService {
 
         // An empty list, not a missing entry: the loader caches a miss as null and reloads it in the foreground.
         const byTeam: Record<string, HogFlow['id'][]> = Object.fromEntries(validIds.map((id) => [id.toString(), []]))
-        for (const row of response.rows) {
+        for (const row of withoutDeactivatedOrganizations('hog_flow', response.rows)) {
             byTeam[row.team_id.toString()].push(row.id)
         }
         return byTeam
@@ -366,7 +377,7 @@ export class HogFlowManagerService {
 
         const response = await this.postgres.query<HogFlowRow>(
             use,
-            `SELECT ${HOG_FLOW_COLUMNS.join(', ')}, ${ROW_VERSION} AS row_version, (${ROW_UNCHANGED}) IS TRUE AS unchanged
+            `SELECT ${HOG_FLOW_COLUMNS.join(', ')}, ${ROW_VERSION} AS row_version, (${ROW_UNCHANGED}) IS TRUE AS unchanged${this.organizationInactiveSelect('f')}
              FROM posthog_hogflow f
              LEFT JOIN unnest($2::uuid[], $3::text[]) AS cached(id, row_version) ON cached.id = f.id
              WHERE f.id = ANY($1)`,
@@ -374,7 +385,10 @@ export class HogFlowManagerService {
             'fetchHogFlows'
         )
 
-        return response.rows.reduce<Record<string, HogFlow | undefined>>((acc, row) => {
+        // Deactivating an organization leaves its flows' rows as they are, so a cached flow is checked too.
+        const rows = withoutDeactivatedOrganizations('hog_flow', response.rows)
+
+        return rows.reduce<Record<string, HogFlow | undefined>>((acc, row) => {
             const cachedFlow = cached.get(row.id)
             if (row.unchanged) {
                 if (cachedFlow) {
