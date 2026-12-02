@@ -1,15 +1,19 @@
-from collections.abc import AsyncIterator
+import io
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import IO, Literal, Self
 
+import pyarrow as pa
 import structlog
+import pyarrow.parquet as pq
 from google.api_core.exceptions import BadRequest
 from google.cloud import bigquery
 from google.cloud.bigquery.table import RowIterator
 
 from posthog.credentials_service.callers import CredentialsCaller
 
+from ...core.blocking import run_blocking
 from ...core.table import TableReference
 from ...facade.contracts import WriteDisposition
 from ...facade.destinations.bigquery import (
@@ -18,11 +22,13 @@ from ...facade.destinations.bigquery import (
     BigQueryLoadResult,
     BigQueryNotFound,
     BigQueryRow,
+    BigQueryUploadResult,
     DatasetReference,
+    quote_identifier,
 )
 from .jobs import BigQueryJobRunner, ParquetLoad, Query, TableCopy
 from .sdk import await_client_call, call_sdk, has_reason
-from .table import BigQueryTable
+from .table import BigQueryField, BigQueryTable
 
 FileFormat = Literal["Parquet"]
 
@@ -134,6 +140,58 @@ class BigQueryClient:
         remote = await call_sdk(self._client.get_table, table.fully_qualified_name)
         remote.labels = {**(remote.labels or {}), **labels}
         await call_sdk(self._client.update_table, remote, ["labels"])
+
+    async def add_columns(self, table: BigQueryTable | TableReference, fields: Sequence[BigQueryField]) -> None:
+        if not fields:
+            return
+
+        clauses = ", ".join(f"ADD COLUMN IF NOT EXISTS {quote_identifier(f.name)} {f.to_ddl_type()}" for f in fields)
+        await self.execute_query(f"ALTER TABLE {table.quoted('`')} {clauses}")
+
+    async def drop_column(self, table: BigQueryTable | TableReference, column: str) -> None:
+        await self.execute_query(f"ALTER TABLE {table.quoted('`')} DROP COLUMN IF EXISTS {quote_identifier(column)}")
+
+    async def delete_rows(self, table: BigQueryTable | TableReference, *, column: str, value: int) -> None:
+        job = Query(
+            sql=f"DELETE FROM {table.quoted('`')} WHERE {quote_identifier(column)} = @value",
+            parameters=(bigquery.ScalarQueryParameter("value", "INT64", value),),
+        )
+        await await_client_call(self._jobs.run(job, allow_replay=False))
+
+    async def merge_tables(
+        self,
+        target: BigQueryTable | TableReference,
+        source: BigQueryTable | TableReference,
+        *,
+        columns: Sequence[str],
+        primary_keys: Sequence[str],
+    ) -> None:
+        if not primary_keys or not set(primary_keys).issubset(columns):
+            raise ValueError("A merge requires primary keys present in the source columns")
+
+        keys = [quote_identifier(k) for k in primary_keys]
+        fields = [quote_identifier(c) for c in columns]
+        condition = " AND ".join(f"T.{k} = S.{k}" for k in keys)
+        updates = ", ".join(f"T.{c} = S.{c}" for c in fields if c not in keys)
+        update_clause = f"WHEN MATCHED THEN UPDATE SET {updates} " if updates else ""
+        values = ", ".join(f"S.{c}" for c in fields)
+        await self.execute_query(
+            f"MERGE {target.quoted('`')} T USING {source.quoted('`')} S ON {condition} "
+            f"{update_clause}WHEN NOT MATCHED THEN INSERT ({', '.join(fields)}) VALUES ({values})"
+        )
+
+    async def _widen_column(self, table: BigQueryTable, field: BigQueryField) -> None:
+        await self.execute_query(
+            f"ALTER TABLE {table.quoted('`')} ALTER COLUMN {quote_identifier(field.name)} SET DATA TYPE {field.to_ddl_type()}"
+        )
+
+    async def prepare_load(self, target: BigQueryTable, data: pa.Table, *, allow_widening: bool = False) -> pa.Table:
+        if allow_widening:
+            for field in target.get_widened_fields(data.schema):
+                await self._widen_column(target, field)
+                target = target.with_field(field)
+
+        return await run_blocking(target.cast_for_load, data)
 
     async def copy_table(
         self,
@@ -249,3 +307,17 @@ class BigQueryClient:
                 raise BigQueryIncompatibleSchemaError(repr(field_name)) from err
 
         return await await_client_call(run_load_job())
+
+    async def load_arrow(
+        self, data: pa.Table, table: BigQueryTable | TableReference, *, write_disposition: WriteDisposition = "append"
+    ) -> BigQueryUploadResult:
+        with io.BytesIO() as file:
+            await run_blocking(pq.write_table, data, file)
+            size = file.tell()
+            file.seek(0)
+            result = await self.load_file(file, "Parquet", table, write_disposition=write_disposition)
+
+        # A load rejects the whole file on a bad row, so success without statistics means every row landed.
+        return BigQueryUploadResult(
+            rows_loaded=result.output_rows if result.output_rows is not None else data.num_rows, bytes_uploaded=size
+        )
