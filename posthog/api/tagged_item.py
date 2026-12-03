@@ -1,6 +1,7 @@
 import dataclasses
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Optional, cast
 from uuid import UUID
 
@@ -136,6 +137,7 @@ def apply_bulk_tag_changes(
     *,
     activity_context: Optional[BulkTagActivityContext] = None,
     validate: Callable[[Sequence, str, list[str]], None] | None = None,
+    on_tags_changed: Callable[[Sequence], Mapping[Any, list[Change]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply an add/remove/set tag mutation to each object and return a per-object result.
 
@@ -146,11 +148,14 @@ def apply_bulk_tag_changes(
     When ``activity_context`` is provided, an activity-log entry carrying a ``tags`` diff is
     recorded for every object whose tags actually change, mirroring the single-object update path
     so the bulk endpoint leaves the same audit trail.
+
+    ``on_tags_changed`` runs inside the tag transaction with the objects whose tags changed. The
+    changes it returns for an object's id are added to that object's entry.
     """
     normalized_tags = normalize_tag_names(tags)
     updated: list[dict[str, Any]] = []
     removed_tag_ids_by_team: defaultdict[int, set[UUID]] = defaultdict(set)
-    activity_entries: list[LogActivityEntry] = []
+    changed: list[tuple[Any, list[str], list[str]]] = []
 
     with tag_assignment_transaction([obj.team_id for obj in objects]) as using:
         for obj in objects:
@@ -167,22 +172,27 @@ def apply_bulk_tag_changes(
             removed_tag_ids_by_team[obj.team_id] |= removed_tag_ids
             updated.append({"id": obj.id, "tags": sorted(new_tags)})
 
-            if activity_context is not None and current_tags != new_tags:
-                activity_entries.append(
-                    _bulk_tag_activity_entry(obj, sorted(current_tags), sorted(new_tags), activity_context)
-                )
+            if current_tags != new_tags:
+                changed.append((obj, sorted(current_tags), sorted(new_tags)))
 
         for team_id, removed_tag_ids in removed_tag_ids_by_team.items():
             cleanup_orphan_tags(team_id, removed_tag_ids)
 
-        if activity_entries:
-            bulk_log_activity(activity_entries, using=using)
+        extra_changes = on_tags_changed([obj for obj, _, _ in changed]) if on_tags_changed and changed else {}
+        if activity_context is not None and changed:
+            bulk_log_activity(
+                [
+                    _bulk_tag_activity_entry(obj, before, after, activity_context, extra_changes.get(obj.id, []))
+                    for obj, before, after in changed
+                ],
+                using=using,
+            )
 
     return updated
 
 
 def _bulk_tag_activity_entry(
-    obj: Any, before: list[str], after: list[str], context: BulkTagActivityContext
+    obj: Any, before: list[str], after: list[str], context: BulkTagActivityContext, extra_changes: list[Change]
 ) -> LogActivityEntry:
     """Build an activity-log entry for a single bulk-tagged object.
 
@@ -201,7 +211,10 @@ def _bulk_tag_activity_entry(
             name=getattr(obj, "name", None) or getattr(obj, "key", None),
             # short_id is how insights are linked in the activity feed; None (and ignored) elsewhere.
             short_id=getattr(obj, "short_id", None),
-            changes=[Change(type=context.scope, action="changed", field="tags", before=before, after=after)],
+            changes=[
+                Change(type=context.scope, action="changed", field="tags", before=before, after=after),
+                *extra_changes,
+            ],
         ),
     )
 
@@ -379,6 +392,22 @@ class TaggedItemViewSetMixin(viewsets.GenericViewSet):
             activity="updated",
         )
 
+    def bulk_tag_lock_scope(self, objects: Sequence) -> AbstractContextManager:
+        """Hook for resources that must lock their own rows around a bulk tag edit.
+
+        ``apply_bulk_tag_changes`` runs inside this scope. A lock taken here comes before the team's
+        tag advisory lock, which is the order a single-object save takes them in.
+        """
+        return nullcontext()
+
+    def on_bulk_tags_changed(self, objects: Sequence) -> Mapping[Any, list[Change]]:
+        """Hook for resources that write more state when a bulk edit changes an object's tags.
+
+        It runs inside the tag transaction, only for objects whose tags changed. Return extra activity
+        changes keyed by object id. They are recorded only when ``bulk_tag_activity_scope`` is set.
+        """
+        return {}
+
     def validate_bulk_tag_changes(self, objects: Sequence, tag_action: str, tags: list[str]) -> None:
         """Hook for resources whose tags carry a rule the bulk path must honor.
 
@@ -476,13 +505,15 @@ class TaggedItemViewSetMixin(viewsets.GenericViewSet):
             if obj_id not in found_ids:
                 errors.append({"id": obj_id, "reason": BULK_UPDATE_TAGS_SKIPPED_REASON})
 
-        updated = apply_bulk_tag_changes(
-            editable_objects,
-            tag_action,
-            tags,
-            activity_context=self._bulk_tag_activity_context(),
-            validate=self.validate_bulk_tag_changes,
-        )
+        with self.bulk_tag_lock_scope(editable_objects):
+            updated = apply_bulk_tag_changes(
+                editable_objects,
+                tag_action,
+                tags,
+                activity_context=self._bulk_tag_activity_context(),
+                validate=self.validate_bulk_tag_changes,
+                on_tags_changed=self.on_bulk_tags_changed,
+            )
         return response.Response({"updated": updated, "skipped": errors})
 
 

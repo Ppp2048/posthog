@@ -8,14 +8,14 @@ import logging
 import builtins
 import functools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn, Optional, cast
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, router, transaction
 from django.db.models import Count, Prefetch, Q, QuerySet, deletion
 from django.http.request import RawPostDataException
 
@@ -79,7 +79,7 @@ from posthog.exceptions_capture import capture_exception
 from posthog.helpers.impersonation import is_impersonated
 from posthog.ip_restrictions import ip_restrictions_exempt_for_secret_keys
 from posthog.models import Team, User
-from posthog.models.activity_logging.activity_log import Detail, Trigger, load_activity, log_activity
+from posthog.models.activity_logging.activity_log import Change, Detail, Trigger, load_activity, log_activity
 from posthog.models.activity_logging.activity_page import ActivityLogPaginatedResponseSerializer, activity_page_response
 from posthog.models.activity_logging.model_activity import ImpersonatedContext
 from posthog.models.person.point_in_time_properties import (
@@ -1059,8 +1059,6 @@ class EvaluationContextSerializerMixin(serializers.Serializer):
             )
 
     def _log_evaluation_context_change(self, obj: FeatureFlag, before: list[str], after: list[str]) -> None:
-        from posthog.models.activity_logging.activity_log import Change, Detail
-
         request = self.context.get("request")
         was_impersonated = is_impersonated(request)
 
@@ -4464,6 +4462,49 @@ class FeatureFlagViewSet(
             for flag in objects
         ):
             raise serializers.ValidationError({"tags": REQUIRE_TAGS_ON_UPDATE_ERROR})
+
+    def _bulk_tagged_flags(self, objects: Sequence) -> QuerySet[FeatureFlag]:
+        # Every query runs on the flag write alias, so the version update uses the connection that holds the row locks.
+        return FeatureFlag.objects_including_soft_deleted.using(router.db_for_write(FeatureFlag)).filter(
+            pk__in=[flag.pk for flag in objects], team__project_id=self.project_id
+        )
+
+    @contextmanager
+    def bulk_tag_lock_scope(self, objects: Sequence) -> Iterator[None]:
+        """Lock the flags before the tag transaction starts.
+
+        A flag save locks its own row and then takes the team's tag advisory lock, so locking the
+        rows here takes the two locks in the same order. Concurrent bulk edits lock in pk order.
+        """
+        flags = self._bulk_tagged_flags(objects)
+        with transaction.atomic(using=flags.db):
+            list(flags.select_for_update(of=("self",)).order_by("pk").values_list("pk"))
+            yield
+
+    def on_bulk_tags_changed(self, objects: Sequence) -> Mapping[Any, list[Change]]:
+        """Bump the version of each flag whose tags changed.
+
+        Without the bump, an editor that loaded the flag before the bulk edit saves as up to date,
+        and its older tag list overwrites the bulk edit. Version history rebuilds each version from
+        the activity entry that records its `version` change, so the bump goes into the bulk entry.
+        """
+        from django.utils import timezone
+
+        from products.feature_flags.backend.flag_version_sync import flag_version_change, increment_flag_versions
+        from products.feature_flags.backend.flags_cache import enqueue_evaluation_cache_invalidation
+        from products.feature_flags.backend.tasks import update_team_flags_cache
+
+        flags = self._bulk_tagged_flags(objects)
+        old_versions = increment_flag_versions(flags, last_modified_by=self.request.user, updated_at=timezone.now())
+
+        # The update fires no post_save signal. The flags service cache and the local evaluation
+        # payload both carry `version`, so this method rebuilds them. Each rebuild has its own
+        # callback, so a failure to enqueue one does not skip the other.
+        for team_id in {flag.team_id for flag in objects}:
+            transaction.on_commit(functools.partial(enqueue_evaluation_cache_invalidation, team_id), using=flags.db)
+            transaction.on_commit(functools.partial(update_team_flags_cache.delay, team_id), using=flags.db)
+
+        return {pk: [flag_version_change(old_version)] for pk, old_version in old_versions.items()}
 
     @extend_schema(request=FeatureFlagCreateRequestSchemaSerializer)
     def create(self, request, *args, **kwargs):

@@ -2430,6 +2430,101 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
         self.assertEqual(set(response.json()["tags"]), {"alpha", "gamma"})
 
+    @parameterized.expand(
+        [
+            ("user_renamed", {"name": "User name", "tags": ["alpha"]}, 200, "User name"),
+            ("user_retagged", {"tags": ["alpha", "beta"]}, 409, "original name"),
+        ]
+    )
+    @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
+    def test_stale_update_after_a_bulk_tag_edit_keeps_the_bulk_tags(
+        self, _name, user_change, expected_status, expected_name, mock_report_user_action
+    ):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/feature_flags/",
+            {"name": "original name", "key": "bulk-then-stale", "tags": ["alpha"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        flag_id = response.json()["id"]
+
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/feature_flags/bulk_update_tags/",
+            {"ids": [flag_id], "action": "add", "tags": ["gamma"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+            {**user_change, "version": 1, "original_flag": {"name": "original name", "tags": ["alpha"]}},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+        flag = FeatureFlag.objects.get(id=flag_id)
+        self.assertEqual(flag.name, expected_name)
+        self.assertEqual(set(flag.tagged_items.values_list("tag__name", flat=True)), {"alpha", "gamma"})
+
+    @patch("products.feature_flags.backend.tasks.update_team_flags_cache.delay")
+    @patch("products.feature_flags.backend.flags_cache.enqueue_evaluation_cache_invalidation")
+    @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
+    def test_bulk_tag_edit_bumps_the_version_of_each_flag_it_changes(
+        self, mock_report_user_action, mock_enqueue_invalidation, mock_update_flags_cache
+    ):
+        flag_ids = {}
+        for key, tags in [("changed", ["alpha"]), ("unchanged", ["alpha", "gamma"])]:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/feature_flags/",
+                {"name": f"{key} name", "key": key, "tags": tags},
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+            flag_ids[key] = response.json()["id"]
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/feature_flags/bulk_update_tags/",
+                {"ids": list(flag_ids.values()), "action": "add", "tags": ["gamma"]},
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        changed = FeatureFlag.objects.get(id=flag_ids["changed"])
+        self.assertEqual(changed.version, 2)
+        self.assertEqual(changed.last_modified_by, self.user)
+        self.assertEqual(FeatureFlag.objects.get(id=flag_ids["unchanged"]).version, 1)
+        mock_enqueue_invalidation.assert_called_once_with(self.team.id)
+        mock_update_flags_cache.assert_called_once_with(self.team.id)
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/feature_flags/{changed.id}",
+            {"name": "later name", "version": 2},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        response = self.client.get(f"/api/projects/{self.team.id}/feature_flags/{changed.id}/versions/2/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        self.assertEqual(response.json()["name"], "changed name")
+
+    def test_bulk_tag_edit_locks_the_flag_rows_before_the_tag_advisory_lock(self):
+        # A flag save takes the row lock and then the advisory lock. The reverse order deadlocks with it.
+        flag = FeatureFlag.objects.create(team=self.team, created_by=self.user, key="lock-order")
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/feature_flags/bulk_update_tags/",
+                {"ids": [flag.id], "action": "add", "tags": ["gamma"]},
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        sql = [query["sql"] for query in queries.captured_queries]
+        row_lock = next(i for i, q in enumerate(sql) if "FOR UPDATE" in q and '"posthog_featureflag"' in q)
+        advisory_lock = next(i for i, q in enumerate(sql) if "pg_advisory_xact_lock" in q)
+        self.assertLess(row_lock, advisory_lock)
+
     @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
     def test_updating_feature_flag_does_not_fail_when_version_not_in_request(self, mock_report_user_action):
         with time_machine.travel("2021-08-25T22:09:14.252Z", tick=False) as frozen_datetime:
