@@ -180,12 +180,15 @@ def apply_bulk_tag_changes(
 
         extra_changes = on_tags_changed([obj for obj, _, _ in changed]) if on_tags_changed and changed else {}
         if activity_context is not None and changed:
+            # Extra changes can be the only record of state that the hook wrote, such as a version
+            # bump. The strict write runs inside the transaction, so its failure rolls back the edit.
             bulk_log_activity(
                 [
                     _bulk_tag_activity_entry(obj, before, after, activity_context, extra_changes.get(obj.id, []))
                     for obj, before, after in changed
                 ],
                 using=using,
+                strict=bool(extra_changes),
             )
 
     return updated

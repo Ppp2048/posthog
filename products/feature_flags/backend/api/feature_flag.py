@@ -4501,11 +4501,15 @@ class FeatureFlagViewSet(
         old_versions = increment_flag_versions(flags, last_modified_by=self.request.user, updated_at=timezone.now())
 
         # The update fires no post_save signal. The flags service cache and the local evaluation
-        # payload both carry `version`, so this method rebuilds them. Each rebuild has its own
-        # callback, so a failure to enqueue one does not skip the other.
+        # payload both carry `version`, so this method rebuilds them. A robust callback logs its own
+        # failure, so a failure to enqueue one rebuild does not skip the callbacks after it.
         for team_id in {flag.team_id for flag in objects}:
-            transaction.on_commit(functools.partial(enqueue_evaluation_cache_invalidation, team_id), using=flags.db)
-            transaction.on_commit(functools.partial(update_team_flags_cache.delay, team_id), using=flags.db)
+            transaction.on_commit(
+                functools.partial(enqueue_evaluation_cache_invalidation, team_id), using=flags.db, robust=True
+            )
+            transaction.on_commit(
+                functools.partial(update_team_flags_cache.delay, team_id), using=flags.db, robust=True
+            )
 
         return {pk: [flag_version_change(old_version)] for pk, old_version in old_versions.items()}
 

@@ -16,7 +16,8 @@ from posthog.test.base import (
 from unittest.mock import ANY, MagicMock, patch
 
 from django.core.cache import cache
-from django.db import IntegrityError, connection
+from django.db import DatabaseError, IntegrityError, connection
+from django.db.models import QuerySet
 from django.test import SimpleTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
@@ -43,6 +44,7 @@ from posthog.api.tagged_item import replace_tags_on_object
 from posthog.api.utils import ServiceRequest
 from posthog.constants import AvailableFeature
 from posthog.models import TaggedItem, User
+from posthog.models.activity_logging.activity_log import ActivityLog
 from posthog.models.group.util import create_group, raw_create_group_ch
 from posthog.models.organization import Organization, OrganizationMembership
 from posthog.models.organization_ip_restrictions import OrganizationIPRestrictions
@@ -2510,6 +2512,28 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         response = self.client.get(f"/api/projects/{self.team.id}/feature_flags/{changed.id}/versions/2/")
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
         self.assertEqual(response.json()["name"], "changed name")
+
+    @override_settings(ACTIVITY_LOG_TRANSACTION_MANAGEMENT=True)
+    def test_bulk_tag_edit_rolls_back_when_the_version_history_write_fails(self):
+        flag = FeatureFlag.objects.create(team=self.team, created_by=self.user, key="history-write", version=1)
+        bulk_create = QuerySet.bulk_create
+
+        def fail_activity_log_writes(queryset, objs, *args, **kwargs):
+            if queryset.model is ActivityLog:
+                raise DatabaseError("activity log write failed")
+            return bulk_create(queryset, objs, *args, **kwargs)
+
+        with patch.object(QuerySet, "bulk_create", fail_activity_log_writes):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/feature_flags/bulk_update_tags/",
+                {"ids": [flag.id], "action": "add", "tags": ["gamma"]},
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        response = self.client.get(f"/api/projects/{self.team.id}/feature_flags/{flag.id}/")
+        self.assertEqual(response.json()["version"], 1)
+        self.assertEqual(response.json()["tags"], [])
 
     def test_bulk_tag_edit_locks_the_flag_rows_before_the_tag_advisory_lock(self):
         # A flag save takes the row lock and then the advisory lock. The reverse order deadlocks with it.
