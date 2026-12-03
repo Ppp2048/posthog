@@ -4504,12 +4504,8 @@ class FeatureFlagViewSet(
         # payload both carry `version`, so this method rebuilds them. A robust callback logs its own
         # failure, so a failure to enqueue one rebuild does not skip the callbacks after it.
         for team_id in {flag.team_id for flag in objects}:
-            transaction.on_commit(
-                functools.partial(enqueue_evaluation_cache_invalidation, team_id), using=flags.db, robust=True
-            )
-            transaction.on_commit(
-                functools.partial(update_team_flags_cache.delay, team_id), using=flags.db, robust=True
-            )
+            for rebuild in (enqueue_evaluation_cache_invalidation, update_team_flags_cache.delay):
+                transaction.on_commit(functools.partial(rebuild, team_id), using=flags.db, robust=True)
 
         return {pk: [flag_version_change(old_version)] for pk, old_version in old_versions.items()}
 

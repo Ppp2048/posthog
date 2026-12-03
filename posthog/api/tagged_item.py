@@ -17,7 +17,13 @@ from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.api.utils import action
 from posthog.helpers.impersonation import is_impersonated
 from posthog.models import Tag, TaggedItem
-from posthog.models.activity_logging.activity_log import Change, Detail, LogActivityEntry, bulk_log_activity
+from posthog.models.activity_logging.activity_log import (
+    Change,
+    Detail,
+    LogActivityEntry,
+    bulk_log_activity,
+    defer_activity_log_events,
+)
 from posthog.models.tag import tag_assignment_transaction, tagify
 from posthog.tag_management import delete_unused_tags
 
@@ -182,14 +188,16 @@ def apply_bulk_tag_changes(
         if activity_context is not None and changed:
             # Extra changes can be the only record of state that the hook wrote, such as a version
             # bump. The strict write runs inside the transaction, so its failure rolls back the edit.
-            bulk_log_activity(
-                [
-                    _bulk_tag_activity_entry(obj, before, after, activity_context, extra_changes.get(obj.id, []))
-                    for obj, before, after in changed
-                ],
-                using=using,
-                strict=bool(extra_changes),
-            )
+            # The event publish waits for the commit, so it runs after the locks are released.
+            with defer_activity_log_events():
+                bulk_log_activity(
+                    [
+                        _bulk_tag_activity_entry(obj, before, after, activity_context, extra_changes.get(obj.id, []))
+                        for obj, before, after in changed
+                    ],
+                    using=using,
+                    strict=bool(extra_changes),
+                )
 
     return updated
 
