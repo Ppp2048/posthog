@@ -4512,14 +4512,12 @@ class FeatureFlagViewSet(
         and its older tag list overwrites the bulk edit. Version history rebuilds each version from
         the activity entry that records its `version` change, so the bump goes into the bulk entry.
         """
-        from django.utils import timezone
-
         from products.feature_flags.backend.flag_version_sync import flag_version_change, increment_flag_versions
         from products.feature_flags.backend.flags_cache import enqueue_evaluation_cache_invalidation
         from products.feature_flags.backend.tasks import update_team_flags_cache
 
         flags = self._bulk_tagged_flags(objects)
-        old_versions = increment_flag_versions(flags, last_modified_by=self.request.user, updated_at=timezone.now())
+        old_versions = increment_flag_versions(flags, editor=cast(User, self.request.user))
 
         # The update fires no post_save signal. The flags service cache and the local evaluation
         # payload both carry `version`, so this method rebuilds them. A robust callback logs its own

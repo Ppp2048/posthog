@@ -29,13 +29,14 @@ pre-bump versions.
 
 from collections import defaultdict
 from collections.abc import Collection
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from django.db import transaction
 from django.db.models import QuerySet, Value
 from django.db.models.functions import Coalesce
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
+from django.utils import timezone
 
 import structlog
 
@@ -48,6 +49,9 @@ from products.feature_flags.backend.facade.config import ConfigFormatError, deco
 from products.feature_flags.backend.facade.references import references
 from products.feature_flags.backend.field_snapshots import capture_fields_before_save, snapshot_if_changed
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
+
+if TYPE_CHECKING:
+    from posthog.models.user import User
 
 logger = structlog.get_logger(__name__)
 
@@ -171,8 +175,10 @@ def bump_dependent_flag_versions_on_flag_definition_change(
     )
 
 
-def increment_flag_versions(flags: QuerySet[FeatureFlag], **fields: Any) -> dict[int, int | None]:
-    """Add one to the version of each flag, set ``fields`` on it, and return its version before the bump.
+def increment_flag_versions(flags: QuerySet[FeatureFlag], editor: "User | None" = None) -> dict[int, int | None]:
+    """Add one to the version of each flag and return its version before the bump.
+
+    With an ``editor``, the bump also records that user and the time as the flag's last edit.
 
     Call it inside a transaction. Each bump needs an activity entry that carries
     ``flag_version_change`` of the returned version, or version history cannot rebuild that version.
@@ -181,7 +187,11 @@ def increment_flag_versions(flags: QuerySet[FeatureFlag], **fields: Any) -> dict
     # flag save takes the same lock in the serializer. A mismatched version breaks version-history
     # reconstruction. of="self" leaves the joined team row unlocked. pk order keeps the lock order consistent.
     old_versions = dict(flags.select_for_update(of=("self",)).order_by("pk").values_list("pk", "version"))
-    flags.filter(pk__in=old_versions.keys()).update(version=Coalesce("version", Value(0)) + 1, **fields)
+    locked = flags.filter(pk__in=old_versions.keys())
+    if editor is None:
+        locked.update(version=Coalesce("version", Value(0)) + 1)
+    else:
+        locked.update(version=Coalesce("version", Value(0)) + 1, last_modified_by=editor, updated_at=timezone.now())
     return old_versions
 
 
