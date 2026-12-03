@@ -8,14 +8,14 @@ import logging
 import builtins
 import functools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn, Optional, cast
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.db import IntegrityError, router, transaction
+from django.db import IntegrityError, OperationalError, router, transaction
 from django.db.models import Count, Prefetch, Q, QuerySet, deletion
 from django.http.request import RawPostDataException
 
@@ -32,6 +32,7 @@ from drf_spectacular.utils import (
     extend_schema_field,
 )
 from prometheus_client import Counter
+from psycopg.errors import DeadlockDetected
 from rest_framework import exceptions, request, serializers, status, viewsets
 from rest_framework.exceptions import ErrorDetail
 from rest_framework.generics import get_object_or_404
@@ -4490,20 +4491,29 @@ class FeatureFlagViewSet(
             pk__in=[flag.pk for flag in objects], team__project_id=self.project_id
         )
 
-    @contextmanager
-    def bulk_tag_lock_scope(self, objects: Sequence) -> Iterator[None]:
-        """Lock the flags before the tag transaction starts.
+    def run_bulk_tag_edit[T](self, objects: Sequence, apply: Callable[[], T]) -> T:
+        """Lock the flags before the tag transaction starts, and retry the edit once on a deadlock.
 
         A flag save locks its own row and then takes the team's tag advisory lock, so locking the
         rows here takes the two locks in the same order. Concurrent bulk edits lock in pk order.
         A save that changes a condition also locks the dependent flags of the saved flag before it
         takes the tag lock. If a selected dependent has a lower pk than the saved flag, the two
-        requests can deadlock and Postgres aborts one with a 500 that the caller can retry.
+        requests deadlock and Postgres aborts one of them. The bulk edit is usually the one aborted,
+        because it waits for the saved flag first. The retry then waits until the save commits.
         """
         flags = self._bulk_tagged_flags(objects)
-        with transaction.atomic(using=flags.db):
-            list(flags.select_for_update(of=("self",)).order_by("pk").values_list("pk"))
-            yield
+
+        def locked_edit() -> T:
+            with transaction.atomic(using=flags.db):
+                list(flags.select_for_update(of=("self",)).order_by("pk").values_list("pk"))
+                return apply()
+
+        try:
+            return locked_edit()
+        except OperationalError as err:
+            if not isinstance(err.__cause__, DeadlockDetected):
+                raise
+        return locked_edit()
 
     def on_bulk_tags_changed(self, objects: Sequence) -> Mapping[Any, list[Change]]:
         """Bump the version of each flag whose tags changed.

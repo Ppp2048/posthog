@@ -16,7 +16,7 @@ from posthog.test.base import (
 from unittest.mock import ANY, MagicMock, patch
 
 from django.core.cache import cache
-from django.db import DatabaseError, IntegrityError, connection
+from django.db import DatabaseError, IntegrityError, OperationalError, connection
 from django.test import SimpleTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
@@ -26,6 +26,7 @@ import requests
 from celery.exceptions import SoftTimeLimitExceeded
 from parameterized import parameterized
 from prometheus_client import REGISTRY
+from psycopg.errors import DeadlockDetected
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
@@ -2649,6 +2650,39 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         row_lock = next(i for i, q in enumerate(sql) if "FOR UPDATE" in q and '"posthog_featureflag"' in q)
         advisory_lock = next(i for i, q in enumerate(sql) if "pg_advisory_xact_lock" in q)
         self.assertLess(row_lock, advisory_lock)
+
+    @parameterized.expand(
+        [
+            ("one_deadlock_is_retried", DeadlockDetected, 1, status.HTTP_200_OK, 2, ["gamma"]),
+            ("a_second_deadlock_fails", DeadlockDetected, 2, status.HTTP_500_INTERNAL_SERVER_ERROR, 1, []),
+            ("other_lock_errors_are_not_retried", None, 1, status.HTTP_500_INTERNAL_SERVER_ERROR, 1, []),
+        ]
+    )
+    def test_bulk_tag_edit_retries_once_when_its_row_lock_deadlocks(
+        self, _name, cause, failures, expected_status, expected_version, expected_tags
+    ):
+        flag = FeatureFlag.objects.create(team=self.team, created_by=self.user, key="deadlock", version=1)
+        attempts = 0
+
+        def deadlock_row_lock(execute, sql, params, many, context):
+            nonlocal attempts
+            if "FOR UPDATE" in sql and '"posthog_featureflag"' in sql and "pg_advisory" not in sql:
+                attempts += 1
+                if attempts <= failures:
+                    raise OperationalError("deadlock detected") from (cause("deadlock detected") if cause else None)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(deadlock_row_lock):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/feature_flags/bulk_update_tags/",
+                {"ids": [flag.id], "action": "add", "tags": ["gamma"]},
+                format="json",
+            )
+        self.assertEqual(response.status_code, expected_status)
+
+        response = self.client.get(f"/api/projects/{self.team.id}/feature_flags/{flag.id}/")
+        self.assertEqual(response.json()["version"], expected_version)
+        self.assertEqual(response.json()["tags"], expected_tags)
 
     @parameterized.expand(
         [

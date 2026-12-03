@@ -1,7 +1,6 @@
 import dataclasses
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Optional, cast
 from uuid import UUID
 
@@ -403,13 +402,13 @@ class TaggedItemViewSetMixin(viewsets.GenericViewSet):
             activity="updated",
         )
 
-    def bulk_tag_lock_scope(self, objects: Sequence) -> AbstractContextManager:
-        """Hook for resources that must lock their own rows around a bulk tag edit.
+    def run_bulk_tag_edit[T](self, objects: Sequence, apply: Callable[[], T]) -> T:
+        """Hook for resources that must lock their own rows around a bulk tag edit, or retry it.
 
-        ``apply_bulk_tag_changes`` runs inside this scope. A lock taken here comes before the team's
-        tag advisory lock, which is the order a single-object save takes them in.
+        ``apply`` runs ``apply_bulk_tag_changes``. A lock taken before calling it comes before the
+        team's tag advisory lock, which is the order a single-object save takes them in.
         """
-        return nullcontext()
+        return apply()
 
     def on_bulk_tags_changed(self, objects: Sequence) -> Mapping[Any, list[Change]]:
         """Hook for resources that write more state when a bulk edit changes an object's tags.
@@ -516,15 +515,17 @@ class TaggedItemViewSetMixin(viewsets.GenericViewSet):
             if obj_id not in found_ids:
                 errors.append({"id": obj_id, "reason": BULK_UPDATE_TAGS_SKIPPED_REASON})
 
-        with self.bulk_tag_lock_scope(editable_objects):
-            updated = apply_bulk_tag_changes(
+        updated = self.run_bulk_tag_edit(
+            editable_objects,
+            lambda: apply_bulk_tag_changes(
                 editable_objects,
                 tag_action,
                 tags,
                 activity_context=self._bulk_tag_activity_context(),
                 validate=self.validate_bulk_tag_changes,
                 on_tags_changed=self.on_bulk_tags_changed,
-            )
+            ),
+        )
         return response.Response({"updated": updated, "skipped": errors})
 
 
