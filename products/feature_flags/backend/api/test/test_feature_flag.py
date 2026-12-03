@@ -2482,6 +2482,9 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
             self.assertEqual(response.status_code, status.HTTP_201_CREATED)
             flag_ids[key] = response.json()["id"]
 
+        previous_editor = User.objects.create_and_join(self.organization, "previous_editor@posthog.com", None)
+        FeatureFlag.objects.filter(pk__in=flag_ids.values()).update(last_modified_by=previous_editor)
+
         with self.captureOnCommitCallbacks(execute=True):
             response = self.client.post(
                 f"/api/projects/{self.team.id}/feature_flags/bulk_update_tags/",

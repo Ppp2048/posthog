@@ -4475,6 +4475,9 @@ class FeatureFlagViewSet(
 
         A flag save locks its own row and then takes the team's tag advisory lock, so locking the
         rows here takes the two locks in the same order. Concurrent bulk edits lock in pk order.
+        A save that changes a condition also locks the dependent flags of the saved flag before it
+        takes the tag lock. If a selected dependent has a lower pk than the saved flag, the two
+        requests can deadlock and Postgres aborts one with a 500 that the caller can retry.
         """
         flags = self._bulk_tagged_flags(objects)
         with transaction.atomic(using=flags.db):
