@@ -9,6 +9,7 @@ from django.db.models import Prefetch, QuerySet, prefetch_related_objects
 
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import response, serializers, status, viewsets
+from rest_framework.request import Request
 from rest_framework.viewsets import GenericViewSet
 
 from posthog.api.pagination import BoundedLimitOffsetPagination
@@ -456,7 +457,7 @@ class TaggedItemViewSetMixin(viewsets.GenericViewSet):
         responses={200: BulkUpdateTagsResponseSerializer},
     )
     @action(methods=["POST"], detail=False)
-    def bulk_update_tags(self, request, **kwargs):
+    def bulk_update_tags(self, request: Request, **kwargs: Any) -> response.Response:
         """
         Bulk update tags on multiple objects.
 
