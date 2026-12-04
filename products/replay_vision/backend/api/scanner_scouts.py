@@ -13,8 +13,8 @@ from posthog.models import User
 from products.access_control.backend.facade.user_access_control import UserAccessControl
 from products.replay_vision.backend.api.cloud_only import ReplayVisionCloudOnly
 from products.replay_vision.backend.api.scout_permissions import ScoutDataAccessPermission
-from products.replay_vision.backend.models.replay_scanner import ScannerType
 from products.replay_vision.backend.scanner_access import scanner_for_recording_derived_read
+from products.replay_vision.backend.scope.load import experiment_id_of
 from products.replay_vision.backend.scout_source import SCOUT_SOURCE_PRODUCT
 from products.replay_vision.backend.scout_template_sync import claim_template_scout
 from products.replay_vision.backend.scout_templates import PLACEHOLDER_PATTERN, ScoutTemplateKey, scout_templates_for
@@ -123,7 +123,12 @@ class ScannerScoutViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
     @action(detail=False, methods=["get"], required_scopes=["replay_scanner:read", "session_recording:read"])
     def templates(self, request: Any, **kwargs: Any) -> Response:
         scanner = scanner_for_recording_derived_read(self)
-        templates = scout_templates_for(str(scanner.id), scanner.scanner_type, scanner.name or "")
+        templates = scout_templates_for(
+            str(scanner.id),
+            scanner.scanner_type,
+            scanner.name or "",
+            watches_experiment=experiment_id_of(scanner) is not None,
+        )
         return Response(ScannerScoutTemplateSerializer(templates, many=True).data)
 
     @extend_schema(
@@ -153,8 +158,12 @@ class ScannerScoutViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
         validated = payload.validated_data
         config_options = dict(validated.get("config", {}))
         if validated["variant_analysis"]:
-            if scanner.scanner_type != ScannerType.EXPERIMENT:
-                raise ValidationError({"variant_analysis": "Variant analysis needs an experiment scanner."})
+            # On the experiment it watches, not the type it is: a scope puts any answer format on an
+            # experiment, and those variants have a readout to analyse like any other.
+            if experiment_id_of(scanner) is None:
+                raise ValidationError(
+                    {"variant_analysis": "Variant analysis needs a scanner that watches an experiment."}
+                )
             existing = signals_facade.scouts_for_source(
                 scanner.team_id, SCOUT_SOURCE_PRODUCT, str(scanner.id), tag=VARIANT_ANALYSIS_TAG
             )
